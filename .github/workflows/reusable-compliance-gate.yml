@@ -1,0 +1,107 @@
+name: "Centralized SOC 2 & ISO 27001 Security Gate"
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: "Path to terraform directory"
+        required: true
+        type: string
+        default: "terraform/gcp"
+      terraform-version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.9.0"
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+  security-events: write
+
+jobs:
+  # ============================================================================
+  # 1. Mandatory Secrets Scan (SOC 2 CC7.1 / ISO A.8.25)
+  # ============================================================================
+  secret-scan:
+    name: "1. Mandatory Secrets Scan (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Caller Repo Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks Secret Detection
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ============================================================================
+  # 2. Checkov SAST & SARIF Report (Strict Enforcement Gate)
+  # ============================================================================
+  security-scan:
+    name: "2. Checkov SAST & SARIF Report"
+    needs: secret-scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Checkov
+        run: pip install checkov
+
+      # Strict Checkov execution (Fails build on any security violation)
+      - name: Run Checkov IaC Security Analysis
+        run: |
+          checkov -d . --framework terraform -o sarif --output-file-path .
+
+      # Upload SARIF even if Checkov failed (if: always())
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ${{ inputs.working-directory }}/results_sarif.sarif
+          category: Mandatory-Central-Compliance-Gate
+
+      # 365-Day audit archive
+      - name: Archive 365-Day Compliance Evidence (SOC 2 Type II)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compliance-audit-evidence-${{ github.sha }}
+          path: ${{ inputs.working-directory }}/results_sarif.sarif
+          retention-days: 365
+
+  # ============================================================================
+  # 3. Terraform Validation & Formatting (ISO A.8.32)
+  # ============================================================================
+  validate:
+    name: "3. Terraform Lint & Validate"
+    needs: security-scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+
+      - name: Enforce Formatting
+        run: terraform fmt -check -recursive
+
+      - name: Validate Syntax
+        run: |
+          terraform init -backend=false
+          terraform validate
