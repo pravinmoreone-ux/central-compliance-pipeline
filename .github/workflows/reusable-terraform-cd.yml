@@ -1,0 +1,57 @@
+name: "Reusable Terraform CD (GCP)"
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment / Terraform environment (dev, stage, prod)"
+        required: true
+        type: string
+      working-directory:
+        description: "Path to terraform directory"
+        required: true
+        type: string
+      terraform-version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.9.0"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: "Terraform init -> plan -> apply (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+    # Enforces the caller repo's Environment protection rules (required reviewers)
+    # and sets the OIDC subject claim to repo:<org>/<repo>:environment:<env>.
+    # Environment-level secrets (GCP_SERVICE_ACCOUNT) are resolved for this job.
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout Caller Repo Code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+
+      - name: Terraform Init
+        run: terraform init -input=false -reconfigure -backend-config=environments/${{ inputs.environment }}/backend.tfvars
+
+      - name: Terraform Plan
+        run: terraform plan -input=false -no-color -var-file=environments/${{ inputs.environment }}/terraform.tfvars -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -input=false -no-color tfplan
